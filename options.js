@@ -24,7 +24,7 @@ function normalizeDomain(raw) {
 // Domains already handled by the built-in named-site paths. Adding one of
 // these would double-register the content script, so they're rejected.
 const RESERVED = [
-  "x.com", "twitter.com", "bsky.app", "pawoo.net", "baraag.net",
+  "x.com", "twitter.com", "bsky.app", "pawoo.net",
   "pixiv.net", "e621.net",
 ];
 
@@ -77,7 +77,8 @@ async function addSite() {
     say("That site is already added.", "err");
     return;
   }
-  const origins = [`https://${d}/*`];
+  // Boards and their media hosts often live on subdomains, so cover both.
+  const origins = [`https://${d}/*`, `https://*.${d}/*`];
   let granted = false;
   try {
     // Must be called from this user gesture; scoped to just this domain.
@@ -101,7 +102,9 @@ async function removeSite(d) {
   const sites = await getSites();
   await ext.storage.local.set({ userSites: sites.filter((x) => x !== d) });
   try {
-    await ext.permissions.remove({ origins: [`https://${d}/*`] });
+    await ext.permissions.remove({
+      origins: [`https://${d}/*`, `https://*.${d}/*`],
+    });
   } catch (_) {
     /* permission may already be gone; storage is the source of truth */
   }
@@ -116,3 +119,20 @@ $domain.addEventListener("keydown", (e) => {
 });
 
 refresh();
+
+// ---- JPG conversion quality ------------------------------------------------
+const $quality = document.getElementById("quality");
+const $qmsg = document.getElementById("qmsg");
+
+ext.storage.local.get({ jpgQuality: 1.0 }, (r) => {
+  const v = Number(r.jpgQuality) || 1;
+  const match = [...$quality.options].find((o) => Number(o.value) === v);
+  $quality.value = match ? match.value : "1";
+});
+
+$quality.addEventListener("change", () => {
+  ext.storage.local.set({ jpgQuality: Number($quality.value) }, () => {
+    $qmsg.textContent = "Saved";
+    setTimeout(() => ($qmsg.textContent = ""), 1200);
+  });
+});

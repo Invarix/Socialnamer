@@ -66,6 +66,25 @@
     <ul id="list"></ul>
 
     <div class="note">
+      <p><strong>JPG conversion quality</strong></p>
+      <p>
+        Only applies when <em>Force JPG</em> converts an image that wasn't
+        already a JPEG. JPEG is a lossy format, so a conversion into it always
+        re-encodes; maximum quality keeps that loss imperceptible at the cost
+        of file size. Saving in the image's original format is always
+        byte-for-byte, and PNG conversion is lossless.
+      </p>
+      <p>
+        <select id="quality">
+          <option value="1">Maximum (largest files, default)</option>
+          <option value="0.95">High (slightly smaller)</option>
+          <option value="0.85">Balanced (smallest)</option>
+        </select>
+        <span id="qmsg" class="muted"></span>
+      </p>
+    </div>
+
+    <div class="note">
       <p><strong>How added sites work</strong></p>
       <p>
         When you add a site, your browser asks permission to access it - approve

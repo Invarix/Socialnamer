@@ -70,15 +70,14 @@
   function extFromUrl(url) {
     try {
       const u = new URL(url, location.href);
+      const KNOWN = ["jpg", "jpeg", "png", "webp", "gif",
+                     "mp4", "m4v", "mov", "webm", "mkv", "avi"];
       const q = (u.searchParams.get("format") || "").toLowerCase();
       if (q) return q === "jpeg" ? "jpg" : q;
-      // bsky: …/<cid>@jpeg  → jpeg
       const at = u.pathname.split("@").pop().toLowerCase();
-      if (["jpg", "jpeg", "png", "webp", "gif"].includes(at))
-        return at === "jpeg" ? "jpg" : at;
+      if (KNOWN.includes(at)) return at === "jpeg" ? "jpg" : at;
       const ext = u.pathname.split(".").pop().toLowerCase();
-      if (["jpg", "jpeg", "png", "webp", "gif"].includes(ext))
-        return ext === "jpeg" ? "jpg" : ext;
+      if (KNOWN.includes(ext)) return ext === "jpeg" ? "jpg" : ext;
     } catch (_) {}
     return "jpg";
   }
@@ -342,7 +341,7 @@
   // Mastodon's web UI shares markup across instances, so one extractor covers
   // them all. To support another instance, add its domain here, to `matches`
   // in manifest.json, and to SITE_PATTERNS + host_permissions as needed.
-  const MASTODON_INSTANCES = ["pawoo.net", "baraag.net"];
+  const MASTODON_INSTANCES = ["pawoo.net"];
 
   const MASTODON_EXTRACTOR = {
     id: "mastodon",
@@ -478,6 +477,7 @@
           const r = await fetch(`${location.origin}/ajax/illust/${artId}`, {
             credentials: "include",
             headers: { Accept: "application/json" },
+            signal: AbortSignal.timeout(8000),
           });
           if (r.ok) {
             const j = await r.json();
@@ -538,6 +538,129 @@
   // `matches` (manifest), and to SITE_PATTERNS + host_permissions.
   const GALLERY_INSTANCES = ["e621.net"];
 
+  // Booru software exposes post metadata in two common JSON shapes. Reading
+  // only one of them silently yields no tags on the other, which is why some
+  // sites fell back to the bare file hash. These helpers normalize both.
+  //
+  //   Shape A: post.tags = { artist: [...], character: [...], ... }
+  //            post.file = { url, ext, md5 }
+  //   Shape B: post.tag_string_artist = "a b c" (space separated, per category)
+  //            post.file_url / large_file_url / file_ext / md5 (top level)
+  //   Shape C: post.tags as Shape A (only when the extended view is
+  //            requested; the default view returns a flat, uncategorized
+  //            array), post.files.original.url, post.files.meta.{md5,ext}
+  const TAG_CATEGORIES = ["artist", "copyright", "character", "species"];
+
+  function booruTags(post) {
+    const out = {};
+    for (const k of TAG_CATEGORIES) out[k] = [];
+    if (!post) return out;
+    const t = post.tags;
+    const categorized = t && typeof t === "object" && !Array.isArray(t);
+    for (const k of TAG_CATEGORIES) {
+      if (categorized && Array.isArray(t[k]) && t[k].length) {
+        out[k] = t[k].slice();
+        continue;
+      }
+      const s = post["tag_string_" + k];
+      if (typeof s === "string" && s.trim()) out[k] = s.trim().split(/\s+/);
+    }
+    return out;
+  }
+
+  function booruFile(post) {
+    const f = (post && post.file) || {};
+    // Newer format: files.original.url plus files.meta.{md5,ext}.
+    const fs = (post && post.files) || {};
+    const orig = fs.original || {};
+    const meta = fs.meta || {};
+    return {
+      url:
+        f.url || orig.url ||
+        (post && (post.file_url || post.large_file_url)) || "",
+      ext: f.ext || meta.ext || (post && post.file_ext) || "",
+      md5: f.md5 || meta.md5 || (post && post.md5) || "",
+    };
+  }
+
+  // Rendition prefixes some software prepends to derived copies of a file.
+  // Stripping them keeps the fallback name equal to the original's name and
+  // lets a derived copy match its original when comparing identities.
+  function stripRendition(name) {
+    return String(name || "").replace(/^(?:sample|preview|thumbnail|thumb)[-_]/i, "");
+  }
+
+  // Tag categories as rendered in the page markup by this booru software.
+  // The numeric classes are part of the software, not any one site: 1 artist,
+  // 3 copyright, 4 character. 0 (general) and 5 (meta) are deliberately
+  // skipped, matching the API path.
+  const DOM_TAG_CATEGORIES = { artist: 1, copyright: 3, character: 4 };
+
+  // Fallback used when the post's JSON endpoint is unavailable (older
+  // deployments, restricted posts, or a blocked request). Reads the same
+  // categories out of the rendered tag list.
+  function booruDomTags() {
+    const out = { artist: [], copyright: [], character: [], species: [] };
+    // Markup that names the category directly (data-category="artist"), with
+    // the tag in a URL-encoded data-name attribute.
+    for (const li of document.querySelectorAll("li[data-category][data-name]")) {
+      const name = li.getAttribute("data-category");
+      if (!out[name]) continue;
+      let t = li.getAttribute("data-name") || "";
+      try {
+        t = decodeURIComponent(t.replace(/\+/g, " "));
+      } catch (_) {
+        /* keep raw */
+      }
+      t = t.trim().replace(/\s+/g, "_");
+      if (t && !out[name].includes(t)) out[name].push(t);
+    }
+    if (out.artist.length || out.copyright.length || out.character.length ||
+        out.species.length) {
+      return out;
+    }
+    // Markup that uses numeric category classes.
+    for (const name of Object.keys(DOM_TAG_CATEGORIES)) {
+      const n = DOM_TAG_CATEGORIES[name];
+      for (const el of document.querySelectorAll(`.tag-type-${n}`)) {
+        let t = el.getAttribute("data-tag-name") || "";
+        if (!t) {
+          const a = el.querySelector("a.search-tag") || el.querySelector("a");
+          t = a ? (a.textContent || "").trim().replace(/\s+/g, "_") : "";
+        }
+        if (t && !out[name].includes(t)) out[name].push(t);
+      }
+    }
+    return out;
+  }
+
+  // Derive full-size URLs from a resized/preview URL. This software stores
+  // renditions under sibling paths with a prefixed filename, and the original
+  // may use a different extension than the resized copy, so several
+  // candidates are offered and the first that resolves wins.
+  function fullSizeCandidates(src, knownExt) {
+    if (!src || !/\/(?:sample|preview|thumbnail|thumbs)[/-_]/i.test(src))
+      return [];
+    const stems = new Set();
+    for (const s of [
+      src.replace(/\/(?:sample|preview|thumbnail|thumbs)\//i, "/original/"),
+      src.replace(/\/(?:sample|preview|thumbnail|thumbs)\//i, "/"),
+    ]) {
+      stems.add(s.replace(/\/(?:sample|preview|thumbnail|thumb)[-_]/i, "/"));
+    }
+    const exts = [];
+    if (knownExt) exts.push(knownExt);
+    for (const e of ["png", "jpg", "gif", "webm", "mp4", "webp"]) {
+      if (!exts.includes(e)) exts.push(e);
+    }
+    const out = [];
+    for (const s of stems) {
+      if (s === src) continue;
+      for (const e of exts) out.push(s.replace(/\.\w+$/, "." + e));
+    }
+    return out;
+  }
+
   const GALLERY_EXTRACTOR = {
     id: "gallery",
     test(loc) {
@@ -550,51 +673,70 @@
     },
     async extract(img) {
       const src = img.currentSrc || img.src || "";
-      let fallbackBase = basenameFromUrl(src);
+      let fallbackBase = stripRendition(basenameFromUrl(src));
       let ext = extFromUrl(src);
 
       // Post id from the page URL, or the clicked thumbnail's enclosing link.
+      // No page-wide fallback: on an index page that would pick some other
+      // post's id and name the file after the wrong post.
       let postId = (location.pathname.match(/\/posts\/(\d+)/) || [])[1] || "";
       if (!postId) {
-        const a =
-          (img.closest && img.closest('a[href*="/posts/"]')) ||
-          document.querySelector('a[href*="/posts/"]');
+        const a = img.closest && img.closest('a[href*="/posts/"]');
         if (a)
           postId =
             (a.getAttribute("href").match(/\/posts\/(\d+)/) || [])[1] || "";
       }
 
-      let tags = [];
+      let cats = null;
       let downloadUrl = "";
       if (postId) {
         try {
-          const r = await fetch(`${location.origin}/posts/${postId}.json`, {
+          // mode=extended asks for categorized tags on software whose
+          // default view returns a flat list; others ignore the parameter.
+          const r = await fetch(`${location.origin}/posts/${postId}.json?mode=extended`, {
             credentials: "include",
             headers: { Accept: "application/json" },
+            signal: AbortSignal.timeout(8000),
           });
           if (r.ok) {
             const j = await r.json();
             const post = j.post || j;
-            const t = (post && post.tags) || {};
-            const take = (arr, n) =>
-              Array.isArray(arr) ? arr.slice(0, n) : [];
-            // Descriptive categories only, in filename order.
-            tags = [
-              ...take(t.artist, 3),
-              ...take(t.copyright, 2),
-              ...take(t.character, 3),
-              ...take(t.species, 3),
-            ].filter((x) => x && x !== "conditional_dnp");
-            if (post && post.file) {
-              if (post.file.url) downloadUrl = post.file.url;
-              if (post.file.ext) ext = post.file.ext;
-              if (post.file.md5) fallbackBase = post.file.md5;
+            const t = booruTags(post);
+            if (t.artist.length || t.copyright.length || t.character.length ||
+                t.species.length) {
+              cats = t;
             }
+            const f = booruFile(post);
+            if (f.url) downloadUrl = f.url; // always the full-size file
+            if (f.ext) ext = f.ext;
+            if (f.md5) fallbackBase = f.md5;
           }
         } catch (_) {
-          /* API blocked or offline - fall back to the file hash below */
+          /* API blocked or offline - the DOM fallback below covers it */
         }
       }
+
+      // If the endpoint gave nothing usable, read the rendered tag list.
+      if (!cats) {
+        const t = booruDomTags();
+        if (t.artist.length || t.copyright.length || t.character.length) {
+          cats = t;
+        }
+      }
+
+      const take = (arr, n) => (Array.isArray(arr) ? arr.slice(0, n) : []);
+      const tags = cats
+        ? [
+            ...take(cats.artist, 3),
+            ...take(cats.copyright, 2),
+            ...take(cats.character, 3),
+            ...take(cats.species, 3),
+          ].filter((x) => x && x !== "conditional_dnp")
+        : [];
+
+      // Prefer the full-size file. If the endpoint didn't supply one, derive
+      // candidates from the resized URL that was clicked.
+      const downloadUrls = downloadUrl ? [] : fullSizeCandidates(src, ext);
 
       return {
         poster: "",
@@ -606,6 +748,7 @@
         imageIndex: 0,
         imageCount: 0,
         downloadUrl,
+        downloadUrls,
         fallbackBase,
         ext,
       };
@@ -661,40 +804,119 @@
     "contextmenu",
     (e) => {
       lastTarget = e.target;
+      // Deferred so the menu itself is never delayed.
+      setTimeout(rememberCurrent, 0);
     },
     true // capture, so we still see it if the page stops propagation
   );
 
+  // Right-clicking is the one moment this tab is certain to be awake with the
+  // post on screen. For sites with no way to recover a name from a bare media
+  // URL, work the name out now and hand it to the background. A later save
+  // from a new tab ("Open image in new tab") then needs nothing from this tab,
+  // which the browser may have throttled or frozen in the background by then.
+  // Only extractors that read the page without network requests run here.
+  const REMEMBER_EXTRACTORS = new Set(["x", "bluesky", "mastodon"]);
+
+  async function rememberCurrent() {
+    try {
+      const extractor = pickExtractor();
+      if (!extractor || !REMEMBER_EXTRACTORS.has(extractor.id)) return;
+      const img = resolveImage("", false);
+      if (!img) return;
+      const key = mediaKey(img.currentSrc || img.src || "");
+      if (!key) return;
+      const info = await describe(img, extractor);
+      if (!info.smart) return;
+      ext.runtime.sendMessage({ type: "SIS_REMEMBER", key, info }).catch(() => {});
+    } catch (_) {
+      /* best effort; a save still works through the other recovery paths */
+    }
+  }
+
   const pickExtractor = () =>
     (window.SIS_EXTRACTORS || []).find((x) => x.test(location)) || null;
 
-  // Rendition-tolerant filename key: strips the extension marker forms that
-  // differ between copies of the same file (Bluesky's @ext, pixiv's
-  // _master1200 family) so two renditions compare equal.
+  // Rendition-tolerant identity key: strips the extension and the suffix or
+  // marker forms that differ between copies of the same file, so a thumbnail
+  // and a full-size copy of one image compare equal.
+  // Identity of a media file for remembering names: the rendition-tolerant
+  // basename, ignored when too short to be a real id. Must match mediaKey in
+  // background.js.
+  function mediaKey(u) {
+    const k = basename(u);
+    return k && k.length >= 8 ? k : "";
+  }
+
   function basename(u) {
     try {
       return new URL(u, location.href).pathname
         .split("/")
         .pop()
         .split("@")[0]
-        .replace(/_(?:master|custom|square)1200/, "");
+        .replace(/_(?:master|custom|square)1200/, "")
+        .replace(/^(?:sample|preview|thumbnail|thumb)[-_]/i, "")
+        .replace(/\.(?:jpe?g|png|webp|gif)$/i, "");
     } catch (_) {
       return "";
     }
+  }
+
+  // Longest hash/id-looking token in a URL, used as a looser fallback when
+  // hosts store renditions under different path shapes.
+  function idToken(u) {
+    const m = String(u || "").match(/[A-Za-z0-9_-]{8,}/g);
+    if (!m) return "";
+    return m.sort((a, b) => b.length - a.length)[0] || "";
+  }
+
+  // All saveable media elements on the page, images first so image behavior
+  // is unchanged when both could match.
+  // Local copy: extFromUrl lives in the extractors scope, not this one.
+  function extOf(url) {
+    try {
+      const KNOWN = ["jpg", "jpeg", "png", "webp", "gif",
+                     "mp4", "m4v", "mov", "webm", "mkv", "avi"];
+      const p = new URL(url, location.href).pathname.split(".").pop().toLowerCase();
+      if (KNOWN.includes(p)) return p === "jpeg" ? "jpg" : p;
+    } catch (_) {}
+    return "";
+  }
+
+  function mediaElements() {
+    return [...document.images, ...document.querySelectorAll("video")];
+  }
+
+  // A <video> may carry a page-scoped blob: URL while the real file sits on a
+  // <source> child. Return a downloadable http(s) URL for an element, if any.
+  function mediaFileUrl(el) {
+    if (!el) return "";
+    const direct = el.currentSrc || el.src || "";
+    if (/^https?:/i.test(direct) && !/\.(m3u8|mpd)(\?|$)/i.test(direct))
+      return direct;
+    if (el.tagName === "VIDEO") {
+      for (const s of el.querySelectorAll("source")) {
+        const u = s.getAttribute("src") || "";
+        if (/^https?:/i.test(u) && !/\.(m3u8|mpd)(\?|$)/i.test(u)) return u;
+      }
+    }
+    return "";
   }
 
   function resolveImage(srcUrl, byUrlOnly) {
     // byUrlOnly is set for cross-tab recovery queries: this tab was not the
     // one right-clicked, so its lastTarget is stale and must be ignored.
     if (!byUrlOnly && lastTarget) {
-      if (lastTarget.tagName === "IMG") return lastTarget;
-      const inner = lastTarget.querySelector && lastTarget.querySelector("img");
+      if (lastTarget.tagName === "IMG" || lastTarget.tagName === "VIDEO")
+        return lastTarget;
+      const inner =
+        lastTarget.querySelector && lastTarget.querySelector("img, video");
       if (inner) return inner;
-      const up = lastTarget.closest && lastTarget.closest("img");
+      const up = lastTarget.closest && lastTarget.closest("img, video");
       if (up) return up;
     }
     if (srcUrl) {
-      const imgs = [...document.images];
+      const imgs = mediaElements();
       const exact = imgs.find(
         (i) => i.currentSrc === srcUrl || i.src === srcUrl
       );
@@ -708,6 +930,15 @@
           (i) => basename(i.currentSrc || i.src) === nb
         );
         if (byName) return byName;
+      }
+      // Looser fallback: match on the longest hash/id token in the URL, which
+      // survives hosts that store renditions under different path shapes.
+      const tok = idToken(srcUrl);
+      if (tok && tok.length >= 8) {
+        const byToken = imgs.find((i) =>
+          (i.currentSrc || i.src || "").includes(tok)
+        );
+        if (byToken) return byToken;
       }
     }
     return null;
@@ -803,6 +1034,32 @@
 
   // ---- respond to the background script -------------------------------------
 
+  async function describe(img, extractor) {
+    // extract may be async (some sources fetch a JSON metadata endpoint).
+    const data = await extractor.extract(img);
+    // For a player whose element carries a blob: URL, hand the background
+    // the real file URL (and its extension) instead.
+    let downloadUrl = data.downloadUrl || "";
+    let urlExt = data.ext;
+    if (!downloadUrl) {
+      const fileUrl = mediaFileUrl(img);
+      const elSrc = img.currentSrc || img.src || "";
+      if (fileUrl && fileUrl !== elSrc) {
+        downloadUrl = fileUrl;
+        urlExt = extOf(fileUrl) || urlExt;
+      }
+    }
+    return {
+      // smart: the name came from post data, not the fallback hash. Lets
+      // cross-tab recovery keep looking instead of accepting a bare hash.
+      smart: !!buildBase(data),
+      base: baseName(data),
+      urlExt,
+      downloadUrl,
+      downloadUrls: data.downloadUrls || [],
+    };
+  }
+
   ext.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg || msg.type !== "SIS_EXTRACT") return false;
     (async () => {
@@ -813,15 +1070,7 @@
           sendResponse({ ok: false });
           return;
         }
-        // extract may be async (some sources fetch a JSON metadata endpoint).
-        const data = await extractor.extract(img);
-        sendResponse({
-          ok: true,
-          base: baseName(data),
-          urlExt: data.ext,
-          downloadUrl: data.downloadUrl || "",
-          downloadUrls: data.downloadUrls || [],
-        });
+        sendResponse({ ok: true, ...(await describe(img, extractor)) });
       } catch (err) {
         sendResponse({ ok: false, reason: String(err && err.message) });
       }

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Socialnamer",
-  "version": "0.5.2",
+  "version": "0.7.5",
   "description": "Smart filenames for images saved from X, Bluesky, Mastodon, Pixiv, and online galleries. Converts WebP to PNG or JPG.",
   "icons": {
     "16": "icon16.png",
@@ -33,8 +33,6 @@
     "https://*.bsky.app/*",
     "https://pawoo.net/*",
     "https://*.pawoo.net/*",
-    "https://baraag.net/*",
-    "https://*.baraag.net/*",
     "https://www.pixiv.net/*",
     "https://i.pximg.net/*",
     "https://e621.net/*",
@@ -50,7 +48,6 @@
         "https://twitter.com/*",
         "https://bsky.app/*",
         "https://pawoo.net/*",
-        "https://baraag.net/*",
         "https://www.pixiv.net/*",
         "https://e621.net/*"
       ],

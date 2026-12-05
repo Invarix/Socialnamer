@@ -9,9 +9,9 @@ and can convert the image format on the way down.
 
 The short version: **Socialnamer collects no personal data and sends nothing
 about you anywhere.** There are no accounts, no analytics, no ads, no trackers,
-and no remote code. The only thing it stores is the list of extra sites you
-choose to add, and that stays on your device. Everything else happens locally,
-only at the moment you invoke the extension.
+and no remote code. It stores only your own settings and, briefly, the
+filenames it builds for images you right-click, all on your device. Everything
+else happens locally, only when you use the extension.
 
 ## What the extension does with data
 
@@ -41,11 +41,19 @@ site the image came from.
 
 ## What it stores
 
-The only thing Socialnamer stores is **the list of additional gallery sites you
-add** on its options page. This list lives in your browser's local extension
-storage on your device. It is your configuration, not personal data; it is never
-transmitted anywhere, and removing a site removes it from the list. Socialnamer
-keeps no history of pages visited, images saved, or filenames generated.
+Socialnamer stores two things, both on your device and never transmitted:
+
+- **Your settings:** the additional gallery sites you add on the options page,
+  and your JPG conversion quality. These live in the browser's local extension
+  storage until you change them; removing a site removes it from the list.
+- **Recently built filenames:** when you right-click an image on X, Bluesky, or
+  a Mastodon instance, the extension works out its filename right away and
+  keeps it in memory, keyed by the image file's id. This is so that saving the
+  image later from its own tab ("Open image in new tab") still gets the right
+  name. At most the last 200 are kept, in the browser's session storage, which
+  lives in memory only and is cleared when the browser closes.
+
+Socialnamer keeps no history of pages visited or images saved.
 
 ## What the extension does NOT do
 
@@ -68,7 +76,7 @@ keeps no history of pages visited, images saved, or filenames generated.
 |---|---|
 | `contextMenus` | Adds the **Download with Socialnamer** item to the right-click menu. |
 | `downloads` | Opens the save dialog pre-filled with the generated filename. |
-| `storage` | Remembers the gallery sites you add. Local to your device; never transmitted. |
+| `storage` | Remembers your settings, and briefly the filenames built for recently right-clicked images (in memory, cleared when the browser closes). Local to your device; never transmitted. |
 | `scripting` | Runs the extension on the gallery sites you add, so filenames work there too. |
 | `declarativeNetRequestWithHostAccess` | Sets the Referer header that a couple of image hosts require in order to serve an image; scoped to those hosts, modifies only that header, and reads no traffic. |
 | Host access to the built-in sites and their image hosts | Reads the post (author, caption, tags, alt text) and fetches the image bytes to rename and, if asked, convert. |

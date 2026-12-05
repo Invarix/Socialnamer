@@ -19,6 +19,70 @@
 
 const ext = globalThis.browser ?? globalThis.chrome;
 
+// ---- time limits -------------------------------------------------------------
+// Nothing the save path waits on may wait forever. A sleeping tab or a stalled
+// server would otherwise hold the save dialog back for minutes.
+const ACTIVE_TAB_MS = 12000; // the right-clicked tab (may fetch post metadata)
+const TAB_REPLY_MS = 6000;   // another open tab answering a recovery query
+const META_MS = 10000;       // metadata endpoints
+const HEADERS_MS = 15000;    // a file host starting to answer
+const STALL_MS = 20000;      // a file transfer making no progress
+const CANDIDATE_BUDGET_MS = 30000; // trying alternate renditions, in total
+
+function withTimeout(promise, ms) {
+  let t;
+  return Promise.race([
+    Promise.resolve(promise).finally(() => clearTimeout(t)),
+    new Promise((_, reject) => {
+      t = setTimeout(() => reject(new Error("timeout")), ms);
+    }),
+  ]);
+}
+
+// Fetch a media file without waiting forever: give up if the host never starts
+// answering or the transfer stops moving; a slow but moving download is allowed
+// to finish. The first bytes are sniffed as they arrive, so a response that is
+// not media (an HTML error page served with status 200) is dropped right away
+// instead of being read in full.
+async function fetchMedia(url) {
+  const c = new AbortController();
+  let timer = setTimeout(() => c.abort(), HEADERS_MS);
+  const rearm = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => c.abort(), STALL_MS);
+  };
+  try {
+    const r = await fetch(url, { credentials: "include", signal: c.signal });
+    if (!r.ok || !r.body) return null;
+    rearm();
+    const reader = r.body.getReader();
+    const chunks = [];
+    let have = 0;
+    let fmt = null;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      have += value.length;
+      rearm();
+      if (!fmt && have >= 16) {
+        fmt = await sniffFormat(new Blob(chunks));
+        if (!fmt) {
+          c.abort();
+          return null;
+        }
+      }
+    }
+    const blob = new Blob(chunks, { type: r.headers.get("content-type") || "" });
+    if (!fmt) fmt = await sniffFormat(blob);
+    return fmt ? { blob, fmt } : null;
+  } catch (_) {
+    return null; // unreachable, stalled, or aborted
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 const MENU = {
   parent: "sis_parent",
   keep: "sis_keep",
@@ -33,8 +97,6 @@ const SITE_PATTERNS = [
   // Mastodon instances (one generic extractor covers them all)
   "https://pawoo.net/*",
   "https://*.pawoo.net/*",
-  "https://baraag.net/*",
-  "https://*.baraag.net/*",
   "https://www.pixiv.net/*",
   "https://e621.net/*",
   // Direct image URLs (opened in their own tab) - no post DOM here, but the
@@ -54,7 +116,11 @@ async function buildMenu() {
   try {
     const { userSites = [] } = await ext.storage.local.get({ userSites: [] });
     if (userSites.length) {
-      patterns = SITE_PATTERNS.concat(userSites.map((d) => `https://${d}/*`));
+      const userPats = [];
+      for (const d of userSites) {
+        userPats.push(`https://${d}/*`, `https://*.${d}/*`);
+      }
+      patterns = SITE_PATTERNS.concat(userPats);
     }
   } catch (_) {
     /* storage unavailable - named sites still work */
@@ -63,7 +129,7 @@ async function buildMenu() {
     ext.contextMenus.create({
       id: MENU.parent,
       title: "Download with Socialnamer",
-      contexts: ["image"],
+      contexts: ["image", "video"],
       documentUrlPatterns: patterns,
     });
     const child = (id, title) =>
@@ -71,7 +137,7 @@ async function buildMenu() {
         id,
         parentId: MENU.parent,
         title,
-        contexts: ["image"],
+        contexts: ["image", "video"],
         documentUrlPatterns: patterns,
       });
     child(MENU.keep, "Keep original format");
@@ -97,11 +163,15 @@ async function syncUserSiteScripts() {
     const { userSites = [] } = await ext.storage.local.get({ userSites: [] });
     const granted = [];
     for (const d of userSites) {
-      const pat = `https://${d}/*`;
-      try {
-        if (await ext.permissions.contains({ origins: [pat] })) granted.push(pat);
-      } catch (_) {
-        /* skip this one */
+      // A board and its media host may sit on different subdomains, so both
+      // the apex and the wildcard are registered when granted.
+      for (const pat of [`https://${d}/*`, `https://*.${d}/*`]) {
+        try {
+          if (await ext.permissions.contains({ origins: [pat] }))
+            granted.push(pat);
+        } catch (_) {
+          /* skip this one */
+        }
       }
     }
     if (granted.length) {
@@ -120,9 +190,76 @@ async function syncUserSiteScripts() {
   }
 }
 
+// ---- names remembered at right-click ---------------------------------------
+// When an image is right-clicked, the content script works out its name and
+// sends it here, keyed by the media file's identity. A later save of the same
+// file from its own tab uses it without asking the original tab. Kept in
+// session storage: in memory, local to this browser, cleared when it closes.
+const REMEMBER_MAX = 200;
+let rememberChain = Promise.resolve();
+
+// Must match mediaKey in content.js.
+function mediaKey(u) {
+  try {
+    const k = new URL(u).pathname
+      .split("/")
+      .pop()
+      .split("@")[0]
+      .replace(/_(?:master|custom|square)1200/, "")
+      .replace(/^(?:sample|preview|thumbnail|thumb)[-_]/i, "")
+      .replace(/\.(?:jpe?g|png|webp|gif)$/i, "");
+    return k.length >= 8 ? k : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+function rememberName(key, info) {
+  const area = ext.storage && ext.storage.session;
+  if (!area || !key || !info || !info.base) return;
+  // Serialized so rapid right-clicks don't overwrite each other's entries.
+  rememberChain = rememberChain
+    .then(async () => {
+      const { remembered = {} } = await area.get({ remembered: {} });
+      remembered[key] = {
+        base: String(info.base),
+        urlExt: info.urlExt || "",
+        downloadUrl: info.downloadUrl || "",
+        downloadUrls: Array.isArray(info.downloadUrls) ? info.downloadUrls : [],
+        t: Date.now(),
+      };
+      const keys = Object.keys(remembered);
+      if (keys.length > REMEMBER_MAX) {
+        keys
+          .sort((a, b) => remembered[a].t - remembered[b].t)
+          .slice(0, keys.length - REMEMBER_MAX)
+          .forEach((k) => delete remembered[k]);
+      }
+      await area.set({ remembered });
+    })
+    .catch(() => {});
+}
+
+async function recallName(url) {
+  const area = ext.storage && ext.storage.session;
+  const key = mediaKey(url);
+  if (!area || !key) return null;
+  try {
+    await rememberChain;
+    const { remembered = {} } = await area.get({ remembered: {} });
+    return remembered[key] || null;
+  } catch (_) {
+    return null;
+  }
+}
+
 // The options page updates storage/permissions, then pings the background to
 // re-register scripts and rebuild the menu.
-ext.runtime.onMessage.addListener((msg) => {
+ext.runtime.onMessage.addListener((msg, sender) => {
+  if (msg && msg.type === "SIS_REMEMBER") {
+    if (sender && sender.id === ext.runtime.id) rememberName(msg.key, msg.info);
+    return false;
+  }
   if (msg && msg.type === "SIS_SITES_CHANGED") {
     syncUserSiteScripts();
     buildMenu();
@@ -172,16 +309,26 @@ ext.contextMenus.onClicked.addListener(async (info, tab) => {
   let srcUrl = info.srcUrl;
   if (!srcUrl || !tab) return;
 
+  // Some players hand the element a page-scoped blob: URL or a streaming
+  // playlist rather than a file. Neither can be fetched or downloaded from
+  // here; the content script is asked for a real file URL below, and if it
+  // has none there is nothing this extension can save.
+  const unsaveable = (u) =>
+    /^blob:/i.test(u) || /^data:/i.test(u) || /\.(m3u8|mpd)(\?|$)/i.test(u);
+
   // Smart filename base from the content script (no extension yet).
   let base = "image";
   let urlExt = "jpg";
   let gotSmart = false;
   let downloadCandidates = [];
   try {
-    const resp = await ext.tabs.sendMessage(
-      tab.id,
-      { type: "SIS_EXTRACT", srcUrl },
-      info.frameId != null ? { frameId: info.frameId } : undefined
+    const resp = await withTimeout(
+      ext.tabs.sendMessage(
+        tab.id,
+        { type: "SIS_EXTRACT", srcUrl },
+        info.frameId != null ? { frameId: info.frameId } : undefined
+      ),
+      ACTIVE_TAB_MS
     );
     if (resp && resp.ok) {
       base = resp.base || base;
@@ -201,12 +348,34 @@ ext.contextMenus.onClicked.addListener(async (info, tab) => {
   // DOM, but the tab the user came from usually still does. Ask the content
   // scripts in open supported-site tabs to locate this image by its
   // rendition-stable basename and extract from the post there.
+  // A name worked out when this image was right-clicked in its original tab.
+  if (!gotSmart) {
+    const r = await recallName(srcUrl);
+    if (r) {
+      base = r.base || base;
+      urlExt = r.urlExt || urlExt;
+      if (r.downloadUrl) srcUrl = r.downloadUrl;
+      if (r.downloadUrls && r.downloadUrls.length) downloadCandidates = r.downloadUrls;
+      gotSmart = true;
+    }
+  }
+
   if (!gotSmart) {
     const found = await findInOpenTabs(srcUrl);
     if (found) {
       base = found.base || base;
       urlExt = found.urlExt || urlExt;
       if (found.downloadUrl) srcUrl = found.downloadUrl;
+      gotSmart = true;
+    }
+  }
+
+  // Direct gallery file URLs: the file hash in the path keys the site's
+  // public post lookup, recovering the post's typed tags with no tab open.
+  if (!gotSmart) {
+    const g = await resolveGalleryByHash(srcUrl);
+    if (g) {
+      base = g;
       gotSmart = true;
     }
   }
@@ -237,6 +406,16 @@ ext.contextMenus.onClicked.addListener(async (info, tab) => {
     }
   }
 
+  // If the only URL we have is a stream or page-scoped blob, there is no file
+  // to save. Stop here rather than handing the download a URL that would fail
+  // or produce a junk file.
+  if (unsaveable(srcUrl)) {
+    console.warn(
+      "[Socialnamer] this media is streamed rather than served as a file, so it cannot be saved."
+    );
+    return;
+  }
+
   // Fetch the bytes once so we can sniff the REAL format (and convert if
   // asked). Candidates from the extractor are better renditions of the same
   // file (e.g. pixiv originals with unknown extension); first success wins.
@@ -245,20 +424,17 @@ ext.contextMenus.onClicked.addListener(async (info, tab) => {
   // otherwise be saved as an .htm file.
   let blob = null;
   let served = urlExt;
-  for (const cand of [...downloadCandidates, srcUrl]) {
-    try {
-      const r = await fetch(cand, { credentials: "include" });
-      if (!r.ok) continue;
-      const b = await r.blob();
-      const s = await sniffFormat(b);
-      if (!s) continue; // not an image (e.g. an HTML error page) - skip
-      blob = b;
-      served = s;
-      srcUrl = cand;
-      break;
-    } catch (_) {
-      /* try the next candidate; total failure falls back below */
-    }
+  const started = Date.now();
+  const original = srcUrl;
+  for (const cand of [...downloadCandidates, original]) {
+    // Alternate renditions share a time budget; the clicked URL is always tried.
+    if (cand !== original && Date.now() - started > CANDIDATE_BUDGET_MS) continue;
+    const got = await fetchMedia(cand);
+    if (!got) continue; // unreachable, stalled, or not media - try the next
+    blob = got.blob;
+    served = got.fmt;
+    srcUrl = cand;
+    break;
   }
 
   // Decide target format from the chosen menu item.
@@ -266,6 +442,10 @@ ext.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId === MENU.png) target = "png";
   else if (info.menuItemId === MENU.jpg) target = "jpg";
   else target = served; // keep original
+
+  // Video is never re-encoded: the image converter would turn it into a single
+  // frame or garbage, so a format choice on a video means "keep the file".
+  if (isVideoFormat(served)) target = served;
 
   const canConvert =
     !!blob &&
@@ -329,6 +509,18 @@ async function saveBlob(blob, filename, fallbackUrl) {
 
 async function saveConverted(blob, fmt, filename, srcFallbackUrl) {
   try {
+    // JPEG is a lossy format by design, so a format change into it always
+    // re-encodes. Default to the encoder's maximum quality; users who prefer
+    // smaller files can lower it in settings. (Same-format saves never reach
+    // this function, so an existing JPEG is never recompressed.)
+    let quality = 1.0;
+    try {
+      const s = await ext.storage.local.get({ jpgQuality: 1.0 });
+      const q = Number(s.jpgQuality);
+      if (q > 0 && q <= 1) quality = q;
+    } catch (_) {
+      /* keep the maximum-quality default */
+    }
     const bmp = await createImageBitmap(blob);
     const canvas = new OffscreenCanvas(bmp.width, bmp.height);
     const ctx = canvas.getContext("2d");
@@ -340,7 +532,7 @@ async function saveConverted(blob, fmt, filename, srcFallbackUrl) {
     ctx.drawImage(bmp, 0, 0);
     const mime = fmt === "png" ? "image/png" : "image/jpeg";
     const out = await canvas.convertToBlob(
-      fmt === "png" ? { type: mime } : { type: mime, quality: 0.95 }
+      fmt === "png" ? { type: mime } : { type: mime, quality }
     );
     // Firefox's event-page background has URL.createObjectURL; blob URLs are
     // more robust than large base64 data URLs. Chrome's service worker lacks
@@ -369,35 +561,146 @@ async function saveConverted(blob, fmt, filename, srcFallbackUrl) {
 // (rendition-tolerant basename matching happens on their side) and return the
 // extracted naming info. Works without the "tabs" permission because
 // tabs.query with url filters is granted by our existing host permissions.
+// Page hosts whose open tabs may still hold the post for a directly-opened
+// image. Built-in sites plus whatever the user added.
+const PAGE_TAB_PATTERNS = [
+  "https://x.com/*",
+  "https://twitter.com/*",
+  "https://bsky.app/*",
+  "https://pawoo.net/*",
+  "https://www.pixiv.net/*",
+  "https://e621.net/*",
+];
+
+// Gallery site domains (built-in). Their file hosts are subdomains, so a
+// direct file URL can be traced back to the site it belongs to.
+const GALLERY_HOSTS = ["e621.net"];
+
 async function findInOpenTabs(srcUrl) {
-  const pageUrls = [
-    "https://x.com/*",
-    "https://twitter.com/*",
-    "https://bsky.app/*",
-    "https://pawoo.net/*",
-    "https://baraag.net/*",
-    "https://www.pixiv.net/*",
-    "https://e621.net/*",
-  ];
+  const pageUrls = [...PAGE_TAB_PATTERNS];
+  try {
+    const { userSites = [] } = await ext.storage.local.get({ userSites: [] });
+    for (const d of userSites) pageUrls.push(`https://${d}/*`, `https://*.${d}/*`);
+  } catch (_) {
+    /* storage unavailable - built-in patterns still apply */
+  }
   let tabs = [];
   try {
     tabs = await ext.tabs.query({ url: pageUrls });
   } catch (_) {
     return null;
   }
-  for (const t of tabs) {
-    try {
-      const resp = await ext.tabs.sendMessage(t.id, {
-        type: "SIS_EXTRACT",
-        srcUrl,
-        byUrlOnly: true,
-      });
-      if (resp && resp.ok && resp.base) return resp;
-    } catch (_) {
-      /* tab without a live content script; try the next one */
-    }
+  // Skip tabs that cannot answer. A discarded tab has no content script, and a
+  // frozen (sleeping) tab holds the message until it wakes, which can take
+  // many minutes. Ask the most recently used tabs all at once, each with a
+  // short reply limit; the first real answer wins.
+  tabs = tabs
+    .filter((t) => !t.discarded && t.frozen !== true && t.status !== "unloaded")
+    .sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))
+    .slice(0, 25);
+  if (!tabs.length) return null;
+  const asks = tabs.map((t) =>
+    withTimeout(
+      ext.tabs.sendMessage(t.id, { type: "SIS_EXTRACT", srcUrl, byUrlOnly: true }),
+      TAB_REPLY_MS
+    ).then((resp) => {
+      // Only accept a name built from post data. A tab that merely returns
+      // the fallback hash must not end the search, or the hash lookup that
+      // follows never gets a chance.
+      if (resp && resp.ok && resp.base && resp.smart !== false) return resp;
+      throw new Error("no match");
+    })
+  );
+  try {
+    return await Promise.any(asks);
+  } catch (_) {
+    return null; // no tab had it, or none answered in time
   }
-  return null;
+}
+
+// Resolve the site a direct file URL belongs to, including user-added ones.
+async function galleryBaseForHost(host) {
+  const bases = [...GALLERY_HOSTS];
+  try {
+    const { userSites = [] } = await ext.storage.local.get({ userSites: [] });
+    bases.push(...userSites);
+  } catch (_) {
+    /* built-in list only */
+  }
+  return bases.find((d) => host === d || host.endsWith("." + d)) || null;
+}
+
+// Gallery file URLs embed the file's content hash. The site's public post
+// lookup turns that hash back into the post, so a directly-opened image can be
+// named from its typed tags even with no tab open - the same idea as the
+// artwork-id lookup used for another supported site.
+async function resolveGalleryByHash(srcUrl) {
+  let host = "";
+  let hash = "";
+  try {
+    const u = new URL(srcUrl);
+    host = u.hostname;
+    const m = u.pathname.match(/([0-9a-f]{32})\.\w+$/i);
+    if (!m) return null;
+    hash = m[1];
+  } catch (_) {
+    return null;
+  }
+  const site = await galleryBaseForHost(host);
+  if (!site) return null;
+  try {
+    // mode=extended asks for categorized tags where the default is a flat
+    // list; software without that parameter ignores it.
+    const r = await fetch(`https://${site}/posts.json?tags=md5:${hash}&mode=extended`, {
+      credentials: "include",
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(META_MS),
+    });
+    if (!r.ok) return null;
+    const j = await r.json();
+    // Search responses come back as a bare array, or wrapped under posts/post.
+    const post =
+      (Array.isArray(j) && j[0]) ||
+      (j && j.posts && j.posts[0]) ||
+      (j && j.post) ||
+      null;
+    if (!post) return null;
+    const t = bgBooruTags(post);
+    const take = (a, n) => (Array.isArray(a) ? a.slice(0, n) : []);
+    const parts = [
+      ...take(t.artist, 3),
+      ...take(t.copyright, 2),
+      ...take(t.character, 3),
+      ...take(t.species, 3),
+    ]
+      .filter((x) => x && x !== "conditional_dnp")
+      .map(bgToken)
+      .filter(Boolean);
+    if (!parts.length) return null;
+    return parts.join("_").replace(/_+/g, "_").slice(0, 180);
+  } catch (_) {
+    return null;
+  }
+}
+
+// Booru post metadata comes in two common JSON shapes; read both. See the
+// matching helper in content.js.
+function bgBooruTags(post) {
+  const cats = ["artist", "copyright", "character", "species"];
+  const out = {};
+  for (const k of cats) out[k] = [];
+  if (!post) return out;
+  const t = post.tags;
+  const categorized = t && typeof t === "object" && !Array.isArray(t);
+  for (const k of cats) {
+    if (categorized && Array.isArray(t[k]) && t[k].length) {
+      out[k] = t[k].slice();
+      continue;
+    }
+    const s = post["tag_string_" + k];
+    if (typeof s === "string" && s.trim()) out[k] = s.trim().split(/\s+/);
+  }
+  return out;
 }
 
 // -- pixiv public artwork endpoint (read-only) --
@@ -410,6 +713,7 @@ async function resolvePixivArtwork(srcUrl) {
   const [, artId, page] = m;
   try {
     const r = await fetch(`https://www.pixiv.net/ajax/illust/${artId}`, {
+      signal: AbortSignal.timeout(META_MS),
       credentials: "include",
     });
     if (!r.ok) return null;
@@ -473,7 +777,7 @@ async function bskyPostFromCid(did, cid) {
     const u =
       `${BSKY_API}/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(did)}` +
       `&limit=100&filter=posts_with_media`;
-    const r = await fetch(u);
+    const r = await fetch(u, { signal: AbortSignal.timeout(META_MS) });
     if (!r.ok) return null;
     const j = await r.json();
     for (const it of j.feed || []) {
@@ -514,7 +818,8 @@ async function bskyPostFromCid(did, cid) {
 async function bskyProfile(did) {
   try {
     const r = await fetch(
-      `${BSKY_API}/app.bsky.actor.getProfile?actor=${encodeURIComponent(did)}`
+      `${BSKY_API}/app.bsky.actor.getProfile?actor=${encodeURIComponent(did)}`,
+      { signal: AbortSignal.timeout(META_MS) }
     );
     if (!r.ok) return null;
     const j = await r.json();
@@ -581,18 +886,31 @@ async function sniffFormat(blob) {
   if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return "png";
   if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "jpg";
   if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) return "gif";
+  // Matroska/WebM: EBML header
+  if (b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) return "webm";
+  // ISO base media (mp4/m4v/mov): "ftyp" at offset 4, brand decides the ext
+  if (b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70) {
+    const brand = String.fromCharCode(b[8], b[9], b[10], b[11]).toLowerCase();
+    return brand.startsWith("qt") ? "mov" : "mp4";
+  }
   return null;
 }
+
+// Container formats that must never be run through the image converter.
+const VIDEO_FORMATS = new Set(["webm", "mp4", "mov", "m4v", "avi", "mkv"]);
+const isVideoFormat = (f) => VIDEO_FORMATS.has(String(f || "").toLowerCase());
 
 function extFromUrl(url) {
   try {
     const u = new URL(url);
+    const KNOWN = ["jpg", "jpeg", "png", "webp", "gif",
+                   "mp4", "m4v", "mov", "webm", "mkv", "avi"];
     const q = (u.searchParams.get("format") || "").toLowerCase();
     if (q) return q === "jpeg" ? "jpg" : q;
     const at = u.pathname.split("@").pop().toLowerCase();
-    if (["jpg", "jpeg", "png", "webp", "gif"].includes(at)) return at === "jpeg" ? "jpg" : at;
+    if (KNOWN.includes(at)) return at === "jpeg" ? "jpg" : at;
     const ex = u.pathname.split(".").pop().toLowerCase();
-    if (["jpg", "jpeg", "png", "webp", "gif"].includes(ex)) return ex === "jpeg" ? "jpg" : ex;
+    if (KNOWN.includes(ex)) return ex === "jpeg" ? "jpg" : ex;
   } catch (_) {}
   return "jpg";
 }

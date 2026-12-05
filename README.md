@@ -2,8 +2,8 @@
 
 # Socialnamer (MV3)
 
-Right-click an image on X/Twitter, Bluesky, Pixiv, a supported Mastodon
-instance, or an online gallery -> **Download with Socialnamer**. It opens a
+Right-click an image or video on X/Twitter, Bluesky, Pixiv, a supported
+Mastodon instance, or an online gallery -> **Download with Socialnamer**. It opens a
 save dialog with an editable filename field, pre-filled from the post -
 artist/poster, handle, tags, and description keywords - and can convert the
 file out of webp on the way down. No more `HiJKlMNoP.jpg`.
@@ -39,15 +39,19 @@ device names (`CON`, `PRN`, ...) are guarded.
 Per-site notes: on Bluesky the `.bsky.social` suffix is trimmed and a handle
 that merely repeats the display name is dropped. On Pixiv the filename is the
 artist, the title, and the first line of the description (the long tag list is
-omitted). Online galleries that expose a per-post metadata endpoint use the
-descriptive tag categories (artist, copyright, character, species) and omit the
-large alphabetical "general" bucket.
+omitted). Online galleries use the descriptive tag categories (artist,
+copyright, character, species) and omit the large alphabetical "general"
+bucket. Tags come from the post's metadata endpoint, or from the rendered tag
+list when that endpoint isn't available. Saves always target the full-size
+file, not the resized copy shown on the page.
 
-Saving from a direct media URL (an image opened in its own tab) still works: if
-the tab you came from is open, the extension finds the post there by the file's
-rendition-stable name. Without such a tab, Bluesky posts are recovered via the
-public AppView API and Pixiv artworks via pixiv's public artwork endpoint;
-other sites fall back to the file hash.
+Saving from a direct media URL (an image opened in its own tab) still works. On
+X, Bluesky, and Mastodon the name is worked out the moment you right-click the
+image to open it, so the save doesn't depend on the original tab, which the
+browser may have put to sleep in the background by then. Failing that, the
+extension asks your open tabs for the post. Bluesky posts can also be recovered
+via the public AppView API, Pixiv artworks via pixiv's public artwork endpoint,
+and gallery files via their hash; anything else falls back to the file hash.
 
 ## Adding your own sites
 
@@ -59,6 +63,23 @@ metadata endpoint the filename uses the descriptive tag categories; on others
 it is cleaned from the image URL. Removing a site revokes that access again.
 The list of sites you add is stored locally on your device and never leaves it.
 
+## Video
+
+Videos get the same treatment as images: the menu appears on them, and the
+filename is built from the same post data (artist, tags, description). Two
+rules differ.
+
+Video is never re-encoded. The format choices in the submenu apply to images
+only; picking one on a video saves the file as-is, because running a video
+through an image encoder would produce a single frame or garbage.
+
+Video only works where the site serves the file directly, which covers
+galleries and Mastodon-style media attachments. Sites that stream video
+through a player (a page-scoped `blob:` URL, or an `.m3u8`/`.mpd` playlist)
+expose no file to save; there the extension stops rather than writing a broken
+download, and notes why in the extension's console. Reassembling a stream into
+a file is a different job than renaming one, and out of scope here.
+
 ## Format conversion (the webp fix)
 
 The submenu gives three choices - picked **before** the save dialog, because an
@@ -67,8 +88,15 @@ extension can't add controls inside the OS Save As window:
 | Item | Behavior |
 |------|----------|
 | **Keep original format** | saved byte-for-byte, with a corrected extension |
-| **Force JPG** | re-encode to JPEG (transparency flattened onto white, q=0.95) |
+| **Force JPG** | re-encode to JPEG (transparency flattened onto white) |
 | **Force PNG** | re-encode to PNG (lossless) |
+
+Conversion only happens when the target format differs from what the site
+actually served, so an image saved in its own format is byte-for-byte and an
+existing JPEG is never recompressed. PNG conversion is lossless. JPEG is a
+lossy format by design, so converting into it re-encodes once; that runs at the
+encoder's maximum quality by default, and the options page offers smaller-file
+settings for anyone who prefers them.
 
 Format is detected by **sniffing the file's magic bytes**, not the URL -
 Bluesky serves webp under a `...@jpeg` URL via content negotiation, so the
@@ -91,7 +119,8 @@ restart; sign through AMO for a permanent one).
 ## Permissions
 
 - `contextMenus`, `downloads`: the menu item and the save dialog.
-- `storage`: remembers the gallery sites you add (local only).
+- `storage`: remembers your settings, and briefly the filenames built for
+  recently right-clicked images (in memory, cleared when the browser closes).
 - `scripting`: runs Socialnamer on the gallery sites you add.
 - `declarativeNetRequestWithHostAccess`: sets the Referer header that a couple
   of image hosts require, scoped to those hosts.
