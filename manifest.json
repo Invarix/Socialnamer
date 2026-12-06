@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Socialnamer",
-  "version": "0.7.5",
+  "version": "0.7.7",
   "description": "Smart filenames for images saved from X, Bluesky, Mastodon, Pixiv, and online galleries. Converts WebP to PNG or JPG.",
   "icons": {
     "16": "icon16.png",

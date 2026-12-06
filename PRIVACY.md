@@ -27,14 +27,15 @@ extension:
    reads the file's first bytes to identify its true format and, if you chose a
    conversion option, re-encodes it locally before saving. The image is never
    sent anywhere other than to your own disk.
-3. **Reads public post metadata from the site's own endpoints** to build the
-   filename. On the page you're viewing this is the page itself; when you save
-   from a direct image URL with no post on screen, the extension reads the
-   platform's public, unauthenticated endpoint (Bluesky's public AppView API,
-   or Pixiv's public artwork endpoint) keyed on the identifier already present
-   in the image URL. These requests identify the artwork or author being saved,
-   never you or your browsing. If a lookup fails, the extension falls back to
-   the default filename.
+3. **Reads public post details from the site the image came from** to build
+   the filename. Besides the page itself, this means the site's own public post
+   endpoint: a Mastodon server's status API, a gallery's per-post metadata, or
+   Pixiv's artwork endpoint, keyed on the post or artwork id already in the page
+   or image URL. When you save from a direct image URL with no post on screen,
+   the extension can also use Bluesky's public AppView API or a gallery's
+   lookup by file hash. These requests identify the artwork or author being
+   saved, never you or your browsing. If a lookup fails, the extension falls
+   back to what the page shows, or to the default filename.
 
 That is the complete list of network activity, and all of it is directed at the
 site the image came from.

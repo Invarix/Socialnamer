@@ -337,96 +337,208 @@
     },
   };
 
-  // ---- MASTODON instances ----------------------------------------------------
-  // Mastodon's web UI shares markup across instances, so one extractor covers
-  // them all. To support another instance, add its domain here, to `matches`
-  // in manifest.json, and to SITE_PATTERNS + host_permissions as needed.
+  // ---- MASTODON ----------------------------------------------------------------
+  // One extractor covers every Mastodon server: the built-in list below, plus
+  // any site added in settings whose page is a Mastodon web app. Current
+  // Mastodon builds its post markup with hashed class names, so the post is
+  // read from the server's own public status API, keyed by the post id. The
+  // page itself is read only when the API can't be used, through the stable
+  // data attributes of current markup and the class names of older versions.
   const MASTODON_INSTANCES = ["pawoo.net"];
+
+  // Every Mastodon web page mounts the app on #mastodon and embeds its initial
+  // state, so an added site is recognized without a per-site list.
+  function isMastodonPage() {
+    return !!(
+      document.getElementById("mastodon") ||
+      document.getElementById("initial-state")
+    );
+  }
+
+  const hostIn = (h, list) => list.some((d) => h === d || h.endsWith("." + d));
+
+  // A media file's identity: its filename without extension. Mastodon keeps
+  // the same filename across the small and original renditions.
+  const fileKey = (u) => (basenameFromUrl(u) || "").replace(/\.\w+$/, "");
+
+  // Every URL that identifies this image: what it shows, its srcset entries,
+  // and the link around it, which points at the full-size file.
+  function mediaUrls(el) {
+    const out = [el.currentSrc, el.src];
+    const ss = el.getAttribute && el.getAttribute("srcset");
+    if (ss) for (const part of ss.split(",")) out.push(part.trim().split(/\s+/)[0]);
+    const a = el.closest && el.closest("a[href]");
+    if (a) out.push(a.href);
+    return out.filter((u) => /^https?:/i.test(u || ""));
+  }
+
+  // Post id: current markup puts it on <article data-id>, older markup on the
+  // status wrapper; a status page carries it in the URL.
+  function statusIdOf(el) {
+    const holder = el && el.closest && el.closest("[data-id]");
+    const id = holder ? holder.getAttribute("data-id") : "";
+    return /^\d+$/.test(id || "") ? id : "";
+  }
+
+  function htmlText(html) {
+    if (!html) return "";
+    try {
+      const marked = String(html)
+        .replace(/<br\s*\/?>/gi, "\n")
+        .replace(/<\/p>/gi, "\n");
+      // DOMParser documents are inert: no scripts run and nothing loads.
+      return new DOMParser().parseFromString(marked, "text/html").body.textContent || "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  async function fetchStatus(id) {
+    try {
+      const r = await fetch(`${location.origin}/api/v1/statuses/${id}`, {
+        credentials: "include",
+        headers: { Accept: "application/json" },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!r.ok) return null;
+      const j = await r.json();
+      return j && (j.reblog || j);
+    } catch (_) {
+      return null; // API off for anonymous readers, or unreachable
+    }
+  }
+
+  function fromStatusApi(s, keys, img) {
+    const acct = (s.account && (s.account.acct || s.account.username)) || "";
+    const poster = (s.account && (s.account.display_name || s.account.username)) || "";
+    const handle = acct ? "@" + acct.split("@")[0] : "";
+    const caption = htmlText(s.content);
+    const media = Array.isArray(s.media_attachments) ? s.media_attachments : [];
+    // Only an attachment whose file matches the clicked image counts; an
+    // avatar or emoji in the same post must not pull in the post's media.
+    const i = media.findIndex((m) =>
+      [m.url, m.preview_url, m.remote_url].some((u) => u && keys.has(fileKey(u)))
+    );
+    const att = i >= 0 ? media[i] : null;
+    const src = img.currentSrc || img.src || "";
+    const downloadUrl = att ? att.url || att.remote_url || "" : "";
+    return {
+      poster,
+      handle,
+      artists: findArtistHandles(caption, handle).map((h) => "@" + h),
+      tags: uniq((s.tags || []).map((t) => t && t.name).filter(Boolean)),
+      caption,
+      alt: (att && att.description) || readAlt(img),
+      imageIndex: att && media.length > 1 ? i + 1 : 0,
+      imageCount: att ? media.length : 0,
+      downloadUrl,
+      fallbackBase: fileKey(downloadUrl || src),
+      ext: extFromUrl(downloadUrl || src),
+    };
+  }
+
+  function fromPage(img, item) {
+    const src = img.currentSrc || img.src || "";
+    let poster = "";
+    let handle = "";
+    let caption = "";
+    let imageIndex = 0;
+    let imageCount = 0;
+    if (item) {
+      const nameEl = item.querySelector(".display-name__html");
+      if (nameEl) poster = (nameEl.textContent || "").trim();
+      // Current markup: the author's handle link is marked; its text is the
+      // handle. Older markup: the .display-name__account span.
+      const handleLink = [...item.querySelectorAll('a[data-main-account-link="true"]')]
+        .find((a) => (a.textContent || "").trim().startsWith("@"));
+      const accEl = handleLink || item.querySelector(".display-name__account");
+      if (accEl) {
+        const acc = (accEl.textContent || "").trim().replace(/^@/, "");
+        if (acc) handle = "@" + acc.split("@")[0];
+      }
+      // Older markup names the text block; current markup only marks it with
+      // the post's language.
+      const textEl =
+        item.querySelector(".status__content") ||
+        [...item.querySelectorAll("[lang]")].find((el) => !el.closest("header"));
+      caption = textEl ? textEl.textContent || "" : "";
+      // Current markup: each image's wrapper carries data-index.
+      const wrap = img.closest && img.closest("[data-index]");
+      if (wrap) {
+        imageCount = item.querySelectorAll("[data-index]").length;
+        imageIndex = imageCount > 1 ? Number(wrap.getAttribute("data-index")) + 1 : 0;
+      } else {
+        const gallery = [...item.querySelectorAll(".media-gallery img")];
+        const k = fileKey(src);
+        const n = gallery.findIndex((el) => el === img || fileKey(el.src) === k);
+        if (gallery.length > 1 && n >= 0) {
+          imageCount = gallery.length;
+          imageIndex = n + 1;
+        }
+      }
+    }
+    if (!handle) {
+      const pm = location.pathname.match(/\/@([^/@]+)(?:@[^/]+)?\/\d+/);
+      if (pm) handle = "@" + decodeURIComponent(pm[1]);
+    }
+    // Full-size file: the link around a gallery image, or the swap from the
+    // small rendition to the original.
+    const link = img.closest && img.closest("a[href]");
+    let downloadUrl = "";
+    if (link && fileKey(link.href) === fileKey(src)) downloadUrl = link.href;
+    else if (/\/small\//.test(src)) downloadUrl = src.replace("/small/", "/original/");
+    return {
+      poster,
+      handle,
+      artists: findArtistHandles(caption, handle).map((h) => "@" + h),
+      tags: uniq(matchesAll(HASHTAG_RE, caption)),
+      caption,
+      alt: readAlt(img),
+      imageIndex,
+      imageCount,
+      downloadUrl,
+      fallbackBase: fileKey(downloadUrl || src),
+      ext: extFromUrl(downloadUrl || src),
+    };
+  }
 
   const MASTODON_EXTRACTOR = {
     id: "mastodon",
     test(loc) {
       const h = loc.hostname;
-      return MASTODON_INSTANCES.some((d) => h === d || h.endsWith("." + d));
+      if (hostIn(h, MASTODON_INSTANCES)) return true;
+      return hostIn(h, galleryUserSites) && isMastodonPage();
     },
-    extract(img) {
-      const src = img.currentSrc || img.src || "";
+    // opts.noNetwork: read the page only (used when remembering a name at
+    // right-click, which must not make requests).
+    async extract(img, opts = {}) {
+      const keys = new Set(mediaUrls(img).map(fileKey).filter((k) => k.length >= 6));
 
-      // URL identity: status pages are /@user/<id> or /@user@remote.tld/<id>.
-      const pm = location.pathname.match(/^\/@([^/@]+)(?:@[^/]+)?\/\d+/);
-      const urlHandle = pm ? decodeURIComponent(pm[1]) : "";
-
-      // Container: the status the image belongs to. In the media lightbox the
-      // img lives in a modal at document root, so fall back to matching the
-      // media file's basename against gallery images still in the page.
-      let item =
-        img.closest(".detailed-status") || img.closest(".status") || null;
-      const base = basenameFromUrl(src);
-      if (!item && base) {
-        for (const other of document.images) {
-          if (other !== img && (other.src || "").includes(base)) {
-            item =
-              other.closest(".detailed-status") ||
-              other.closest(".status") ||
-              null;
-            if (item) break;
+      // The post this image belongs to. A lightbox image sits outside the
+      // post, so match its file against the images still in the page.
+      let item = (img.closest && img.closest("[data-id]")) || null;
+      let id = statusIdOf(img);
+      if (!id) {
+        for (const other of document.querySelectorAll("img, video")) {
+          if (other === img) continue;
+          if (mediaUrls(other).some((u) => keys.has(fileKey(u)))) {
+            const oid = statusIdOf(other);
+            if (oid) {
+              id = oid;
+              item = other.closest("[data-id]");
+              break;
+            }
           }
         }
       }
+      if (!id) id = (location.pathname.match(/\/@[^/]+\/(\d+)/) || [])[1] || "";
+      if (!item) item = img.closest(".detailed-status") || img.closest(".status") || null;
 
-      // Author: display name and @handle from the status header.
-      let poster = "";
-      let handle = "";
-      if (item) {
-        const nameEl = item.querySelector(".display-name__html");
-        if (nameEl) poster = (nameEl.textContent || "").trim();
-        const accEl = item.querySelector(".display-name__account");
-        if (accEl) {
-          // "@user" locally or "@user@remote.tld" for federated authors.
-          const acc = (accEl.textContent || "").trim().replace(/^@/, "");
-          handle = "@" + acc.split("@")[0];
-        }
+      if (id && !opts.noNetwork) {
+        const s = await fetchStatus(id);
+        if (s) return fromStatusApi(s, keys, img);
       }
-      if (!handle && urlHandle) handle = "@" + urlHandle;
-
-      // Caption: status text. Hashtags render inside it, so HASHTAG_RE works.
-      const textEl = item ? item.querySelector(".status__content") : null;
-      const caption = textEl ? textEl.textContent : "";
-
-      // Position within the post's media gallery for multi-image numbering.
-      let imageIndex = 0;
-      let imageCount = 0;
-      const galleryImgs = item
-        ? [...item.querySelectorAll(".media-gallery img")]
-        : [];
-      if (galleryImgs.length) {
-        imageCount = galleryImgs.length;
-        let i = galleryImgs.indexOf(img);
-        if (i < 0 && base)
-          i = galleryImgs.findIndex((el) => (el.src || "").includes(base));
-        if (i >= 0) imageIndex = i + 1;
-      }
-
-      // Quality upgrade: gallery thumbs are the /small/ rendition and the
-      // full file lives at /original/ on the same path. Hand the background
-      // the better URL to download.
-      const downloadUrl = /\/small\//.test(src)
-        ? src.replace("/small/", "/original/")
-        : "";
-
-      return {
-        poster,
-        handle,
-        artists: findArtistHandles(caption, handle).map((h) => "@" + h),
-        tags: uniq(matchesAll(HASHTAG_RE, caption)),
-        caption,
-        alt: readAlt(img),
-        imageIndex,
-        imageCount,
-        downloadUrl,
-        fallbackBase: base,
-        ext: extFromUrl(src),
-      };
+      return fromPage(img, item);
     },
   };
 
@@ -639,7 +751,7 @@
   // may use a different extension than the resized copy, so several
   // candidates are offered and the first that resolves wins.
   function fullSizeCandidates(src, knownExt) {
-    if (!src || !/\/(?:sample|preview|thumbnail|thumbs)[/-_]/i.test(src))
+    if (!src || !/\/(?:sample|preview|thumbnail|thumbs)[/_-]/i.test(src))
       return [];
     const stems = new Set();
     for (const s of [
@@ -815,7 +927,7 @@
   // URL, work the name out now and hand it to the background. A later save
   // from a new tab ("Open image in new tab") then needs nothing from this tab,
   // which the browser may have throttled or frozen in the background by then.
-  // Only extractors that read the page without network requests run here.
+  // Extractors run here in page-only mode: no network requests.
   const REMEMBER_EXTRACTORS = new Set(["x", "bluesky", "mastodon"]);
 
   async function rememberCurrent() {
@@ -826,7 +938,7 @@
       if (!img) return;
       const key = mediaKey(img.currentSrc || img.src || "");
       if (!key) return;
-      const info = await describe(img, extractor);
+      const info = await describe(img, extractor, { noNetwork: true });
       if (!info.smart) return;
       ext.runtime.sendMessage({ type: "SIS_REMEMBER", key, info }).catch(() => {});
     } catch (_) {
@@ -1034,9 +1146,9 @@
 
   // ---- respond to the background script -------------------------------------
 
-  async function describe(img, extractor) {
+  async function describe(img, extractor, opts) {
     // extract may be async (some sources fetch a JSON metadata endpoint).
-    const data = await extractor.extract(img);
+    const data = await extractor.extract(img, opts || {});
     // For a player whose element carries a blob: URL, hand the background
     // the real file URL (and its extension) instead.
     let downloadUrl = data.downloadUrl || "";

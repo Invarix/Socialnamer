@@ -56,11 +56,14 @@ and gallery files via their hash; anything else falls back to the file hash.
 ## Adding your own sites
 
 X, Bluesky, Pixiv, and Mastodon work out of the box. To enable Socialnamer on
-another gallery, open the extension's options page (Extensions -> Socialnamer
--> Details -> Extension options), type the site's domain, and approve the
-access prompt your browser shows. On sites that expose a standard per-post
-metadata endpoint the filename uses the descriptive tag categories; on others
-it is cleaned from the image URL. Removing a site revokes that access again.
+another gallery or Mastodon server, open the extension's options page
+(Extensions -> Socialnamer -> Details -> Extension options), type the site's
+domain, and approve the access prompt your browser shows. A Mastodon server is
+recognized automatically and named like any other post: author, handle, text,
+tags, and image order, read from the server's public status API (or from the
+page, if the server keeps its API private). Galleries that expose a standard
+per-post metadata endpoint use the descriptive tag categories; other sites get
+a name cleaned from the image URL. Removing a site revokes that access again.
 The list of sites you add is stored locally on your device and never leaves it.
 
 ## Video

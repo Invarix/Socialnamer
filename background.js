@@ -270,6 +270,47 @@ ext.runtime.onMessage.addListener((msg, sender) => {
 ext.runtime.onInstalled.addListener(buildMenu);
 ext.runtime.onStartup && ext.runtime.onStartup.addListener(buildMenu);
 ext.runtime.onInstalled.addListener(syncUserSiteScripts);
+
+// ---- stale site grants -------------------------------------------------------
+// Sites dropped from the manifest in a later version can stay on record as
+// granted, because the optional access (any https site, used for sites added
+// in settings) still covers them, and they linger in the browser's site access
+// list. On install and every update, revoke any granted site the extension no
+// longer needs: not built in, and not added by the user. Each site is revoked
+// separately so one refusal can't block the rest.
+function patternHost(p) {
+  const m = String(p).match(/^[a-z*]+:\/\/([^/]+)\//i);
+  return m ? m[1].replace(/^\*\./, "").toLowerCase() : "";
+}
+
+async function pruneStaleGrants() {
+  try {
+    const mf = ext.runtime.getManifest();
+    const keep = new Set(
+      [
+        ...(mf.host_permissions || []),
+        ...(mf.content_scripts || []).flatMap((c) => c.matches || []),
+      ].map(patternHost)
+    );
+    const { userSites = [] } = await ext.storage.local.get({ userSites: [] });
+    for (const d of userSites) keep.add(String(d).toLowerCase());
+    const needed = (host) =>
+      !host || [...keep].some((k) => host === k || host.endsWith("." + k));
+    const { origins = [] } = await ext.permissions.getAll();
+    for (const o of origins) {
+      if (o === "https://*/*" || o === "<all_urls>") continue;
+      if (needed(patternHost(o))) continue;
+      try {
+        await ext.permissions.remove({ origins: [o] });
+      } catch (_) {
+        /* not removable (e.g. still required); leave it */
+      }
+    }
+  } catch (err) {
+    console.error("[Socialnamer] grant cleanup failed:", err);
+  }
+}
+ext.runtime.onInstalled.addListener(pruneStaleGrants);
 ext.runtime.onStartup && ext.runtime.onStartup.addListener(syncUserSiteScripts);
 
 // pximg refuses requests without a pixiv Referer. Downloads set the header
